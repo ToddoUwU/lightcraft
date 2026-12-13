@@ -1,8 +1,13 @@
 //! Photoshop PSD/PSB merged-composite reader (clean-room, from the public file-format description):
 //! 8/16/32-bit gray, RGB, CMYK, indexed, duotone (as gray); raw or PackBits/RLE image data;
 //! ICC (resource 1039), EXIF (1058), XMP (1060); transparency when the layer count is negative.
+//! Also a flat-file writer ([`encode`]): the merged image of an 8- or 16-bit gray/RGB document
+//! with no layers, so an image editor opens it as one background layer and saves back to it.
 
-use crate::convert::{Buf, Meta, Model, Raw, check_size, finish};
+use craft_psd::{ImageResource, resources::ids};
+
+use crate::convert::{Buf, Meta, Model, Raw, finish};
+use crate::encode::{EncodeImage, EncodeMeta, Samples};
 use crate::{DecodeOptions, Decoded, Error, Format, Result};
 
 const F: Format = Format::Psd;
@@ -11,11 +16,13 @@ fn err(s: &str) -> Error {
     Error::Malformed(F, s.to_string())
 }
 
+#[cfg(test)]
 struct Rd<'a> {
     b: &'a [u8],
     p: usize,
 }
 
+#[cfg(test)]
 impl<'a> Rd<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let end = self.p.checked_add(n).filter(|&e| e <= self.b.len()).ok_or_else(|| err("truncated"))?;
@@ -31,56 +38,50 @@ impl<'a> Rd<'a> {
         let s = self.take(4)?;
         Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
     }
-    fn u64(&mut self) -> Result<u64> {
-        let s = self.take(8)?;
-        Ok(u64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+}
+
+/// The merged composite of `bytes`. A file whose image resources section doesn't parse is opened
+/// from the original bytes with its resources omitted: the picture still decodes, without its
+/// profile and metadata.
+fn open_merged<'a>(bytes: &'a [u8], opts: &DecodeOptions) -> Result<craft_psd::merged::Merged<'a>> {
+    let error = match open_exact(bytes, opts) {
+        Ok(merged) => return Ok(merged),
+        // A pixel-limit refusal is final, so recovery cannot decode an oversized image.
+        Err(error @ Error::TooLarge(..)) => return Err(error),
+        Err(error) => error,
+    };
+    let Ok(head) = craft_psd::HeadView::from_bytes(bytes) else { return Err(error) };
+    // Only malformed resource records permit recovery; valid heads keep their original errors.
+    if !head.resources().any(|resource| resource.is_err()) {
+        return Err(error);
     }
+    craft_psd::merged::Merged::open_without_resources(bytes, opts.max_pixels).map_err(|_| error)
+}
+
+fn open_exact<'a>(bytes: &'a [u8], opts: &DecodeOptions) -> Result<craft_psd::merged::Merged<'a>> {
+    craft_psd::merged::Merged::open(bytes, opts.max_pixels).map_err(|error| match error {
+        craft_psd::PsdError::LimitExceeded("pixel count") => {
+            let (w, h) = craft_psd::merged::declared_dimensions(bytes).unwrap_or((0, 0));
+            Error::TooLarge(u64::from(w), u64::from(h))
+        }
+        craft_psd::PsdError::Invalid(message) => err(&message),
+        craft_psd::PsdError::UnexpectedEof { .. } => err("truncated"),
+        other => err(&other.to_string()),
+    })
 }
 
 pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
-    let mut r = Rd { b: bytes, p: 0 };
-    if r.take(4)? != b"8BPS" {
-        return Err(err("bad signature"));
-    }
-    let version = r.u16()?;
-    let psb = match version {
-        1 => false,
-        2 => true,
-        _ => return Err(err("bad version")),
-    };
-    r.take(6)?;
-    let channels = r.u16()? as usize;
-    let height = r.u32()? as usize;
-    let width = r.u32()? as usize;
-    let depth = r.u16()?;
-    let mode = r.u16()?;
-    check_size(F, width as u64, height as u64, opts)?;
-    if channels == 0 || channels > 56 {
-        return Err(err("bad channel count"));
-    }
-
-    // Colour mode data (palette for indexed).
-    let cm_len = r.u32()? as usize;
-    let color_mode_data = r.take(cm_len)?;
-
-    // Image resources.
-    let res_len = r.u32()? as usize;
-    let res = r.take(res_len)?;
-    let (icc, exif, xmp) = resources(res);
-
-    // Layer and mask information: only the layer count sign matters (merged transparency).
-    let lm_len = if psb { r.u64()? } else { u64::from(r.u32()?) };
-    let lm = r.take(usize::try_from(lm_len).map_err(|_| err("truncated"))?)?;
-    let merged_transparency = if lm.len() >= if psb { 10 } else { 6 } {
-        let off = if psb { 8 } else { 4 };
-        let count = i16::from_be_bytes([lm[off], lm[off + 1]]);
-        count < 0
-    } else {
-        false
-    };
+    let merged = open_merged(bytes, opts)?;
+    let head = &merged.head;
+    let h = &head.header;
+    let (channels, width, height, depth, mode) = (usize::from(h.channels), h.width as usize, h.height as usize, h.depth, h.color_mode.as_u16());
+    let color_mode_data = head.color_mode_data.as_slice();
+    let icc = last_resource(&head.resources, ids::ICC_PROFILE).map(<[u8]>::to_vec);
+    let exif = last_exif(&head.resources).map(<[u8]>::to_vec);
+    let xmp = last_resource(&head.resources, ids::XMP).map(|data| String::from_utf8_lossy(data).trim_end_matches('\0').into());
+    let merged_transparency = merged.transparency;
 
     // Image data.
-    let compression = r.u16()?;
     let bpc = match depth {
         8 => 1usize,
         16 => 2,
@@ -106,57 +107,13 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     let used = n_color + alpha as usize;
     let too_large = || Error::TooLarge(width as u64, height as u64);
     let n = width.checked_mul(height).ok_or_else(too_large)?;
-    let row_bytes = width.checked_mul(bpc).ok_or_else(too_large)?;
-    let plane = n.checked_mul(bpc).ok_or_else(too_large)?;
-    let mut planes: Vec<Vec<u8>> = Vec::with_capacity(used);
-    match compression {
-        0 => {
-            // Raw planes are borrowed from the input, so their size is bounded by the file.
-            for _ in 0..used {
-                planes.push(r.take(plane)?.to_vec());
-            }
-        }
-        1 => {
-            // Row byte-count table: one entry per row per channel (all channels, since the data
-            // follows it). Taken from the input before anything is allocated from it.
-            let entry = if psb { 4 } else { 2 };
-            let table_len = channels.checked_mul(height).and_then(|c| c.checked_mul(entry)).ok_or_else(|| err("truncated"))?;
-            let table = r.take(table_len)?;
-            let count = |i: usize| -> usize {
-                let at = i.saturating_mul(entry);
-                match table.get(at..at.saturating_add(entry)) {
-                    Some(&[a, b]) => usize::from(u16::from_be_bytes([a, b])),
-                    Some(&[a, b, c, d]) => u32::from_be_bytes([a, b, c, d]) as usize,
-                    _ => 0,
-                }
-            };
-            // PackBits expands at most 64× (a 2-byte repeat run yields 128 bytes), so a row needs
-            // at least this many encoded bytes. Requiring it (and the data being present) before
-            // allocating bounds the decoded planes by the file size: a tiny file can no longer
-            // declare gigabytes of zero-padded or repeat-run rows.
-            let min_row = row_bytes.div_ceil(128).saturating_mul(2);
-            let mut data_len = 0usize;
-            for i in 0..used.saturating_mul(height) {
-                let c = count(i);
-                if c < min_row {
-                    return Err(err("RLE row too short for its width"));
-                }
-                data_len = data_len.saturating_add(c);
-            }
-            if data_len > bytes.len().saturating_sub(r.p) {
-                return Err(err("truncated"));
-            }
-            for c in 0..used {
-                let mut out = zeroed::<u8>(plane, too_large)?;
-                for (y, row) in out.chunks_exact_mut(row_bytes).enumerate() {
-                    let src = r.take(count(c * height + y))?;
-                    unpackbits(src, row)?;
-                }
-                planes.push(out);
-            }
-        }
-        _ => return Err(Error::Unsupported(F, "ZIP-compressed merged image data")),
-    }
+    let planes = merged.read_planes(used).map_err(|error| match error {
+        craft_psd::PsdError::LimitExceeded(_) | craft_psd::PsdError::OutOfMemory(_) => too_large(),
+        craft_psd::PsdError::Unsupported(_) => Error::Unsupported(F, "ZIP-compressed merged image data"),
+        craft_psd::PsdError::Invalid(message) => err(&message),
+        craft_psd::PsdError::UnexpectedEof { .. } => err("truncated"),
+        other => err(&other.to_string()),
+    })?;
     let samples = n.checked_mul(used).ok_or_else(too_large)?;
 
     // Interleave to device samples.
@@ -211,44 +168,43 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     finish(F, raw, Meta { icc, exif, xmp, ..Default::default() }, (width as u32, height as u32), opts)
 }
 
+/// The largest side a PSD (version 1) may have; larger documents need PSB.
+pub const MAX_SIDE: u32 = 30_000;
+
+/// Write a flat PSD: header, the image resources for `meta` (resolution 1005, ICC 1039, EXIF
+/// 1058, XMP 1060), an empty layer section and the merged image. 8-bit planes are PackBits
+/// compressed, 16-bit ones stored raw (PackBits saves little on 16-bit photos). Gray or RGB;
+/// alpha is dropped (the render is opaque). Float samples are refused.
+pub(crate) fn encode(img: &EncodeImage, meta: &EncodeMeta) -> Result<Vec<u8>> {
+    img.validate()?;
+    let (w, h) = (img.width, img.height);
+    if w > MAX_SIDE || h > MAX_SIDE {
+        return Err(Error::Encode(format!("{w} × {h} is larger than a PSD can hold ({MAX_SIDE} px a side): use TIFF")));
+    }
+    let samples = match img.samples {
+        Samples::U8(s) => craft_psd::flat::Samples::U8(s),
+        Samples::U16(s) => craft_psd::flat::Samples::U16(s),
+        Samples::F32(_) => return Err(Error::Encode("32-bit float PSD is not supported: use TIFF".into())),
+    };
+    let metadata = craft_psd::flat::Metadata { icc: meta.icc, exif: meta.exif, xmp: meta.xmp, ppi: meta.ppi };
+    craft_psd::flat::write(w, h, img.channels, samples, metadata).map_err(|error| Error::Encode(error.to_string()))
+}
+
 /// Stored dimensions and EXIF orientation (resource 1058) from the header and image resources,
 /// without reading the merged image data. Refused, as a decode would refuse it: an unsupported
 /// depth, colour mode or compression, or merged image data that runs past the end of the file
 /// (truncated). The run-length data itself is not unpacked.
 pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
-    let mut r = Rd { b: bytes, p: 0 };
-    if r.take(4)? != b"8BPS" {
-        return Err(err("bad signature"));
-    }
-    let psb = match r.u16()? {
-        1 => false,
-        2 => true,
-        _ => return Err(err("bad version")),
-    };
-    r.take(6)?;
-    let channels = r.u16()? as usize;
-    let height = r.u32()? as usize;
-    let width = r.u32()? as usize;
-    let depth = r.u16()?;
-    let mode = r.u16()?;
-    check_size(F, width as u64, height as u64, &DecodeOptions::default())?;
-    if channels == 0 || channels > 56 {
-        return Err(err("bad channel count"));
-    }
-    let cm_len = r.u32()? as usize;
-    let color_mode_data = r.take(cm_len)?;
-    let res_len = r.u32()? as usize;
-    let (_, exif, _) = resources(r.take(res_len)?);
-    let lm_len = if psb { r.u64()? as usize } else { r.u32()? as usize };
-    r.take(lm_len)?;
-    let compression = r.u16()?;
-    let bpc = match depth {
-        8 => 1usize,
-        16 => 2,
-        32 => 4,
+    let merged = open_merged(bytes, &DecodeOptions::default())?;
+    let head = &merged.head;
+    let h = &head.header;
+    let (channels, width, height, depth, mode) = (usize::from(h.channels), h.width as usize, h.height as usize, h.depth, h.color_mode.as_u16());
+    let color_mode_data = head.color_mode_data.as_slice();
+    match depth {
+        8 | 16 | 32 => {}
         1 => return Err(Error::Unsupported(F, "1-bit bitmap PSD")),
         _ => return Err(err("bad depth")),
-    };
+    }
     let n_color = match mode {
         1 | 8 | 7 | 2 => 1,
         3 => 3,
@@ -262,25 +218,13 @@ pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     if mode == 2 && (color_mode_data.len() < 768 || depth != 8) {
         return Err(err("bad indexed palette"));
     }
-    let rest = bytes.len().saturating_sub(r.p);
-    let need = match compression {
-        0 => width.checked_mul(height).and_then(|n| n.checked_mul(bpc)).and_then(|n| n.checked_mul(channels)),
-        1 => {
-            // the row byte counts, then the rows they count
-            let rows = channels.checked_mul(height).ok_or_else(|| err("truncated"))?;
-            let table = rows.checked_mul(if psb { 4 } else { 2 }).filter(|&t| t <= rest).ok_or_else(|| err("truncated"))?;
-            let mut total = table;
-            for _ in 0..rows {
-                total = total.saturating_add(if psb { r.u32()? as usize } else { r.u16()? as usize });
-            }
-            Some(total)
-        }
-        _ => return Err(Error::Unsupported(F, "ZIP-compressed merged image data")),
-    };
-    if need.is_none_or(|n| n > rest) {
-        return Err(err("truncated"));
-    }
-    let orientation = exif.as_deref().map(crate::exif::summarize).unwrap_or_default().orientation.unwrap_or(1);
+    merged.validate_all().map_err(|error| match error {
+        craft_psd::PsdError::Unsupported(_) => Error::Unsupported(F, "ZIP-compressed merged image data"),
+        craft_psd::PsdError::Invalid(message) => err(&message),
+        craft_psd::PsdError::UnexpectedEof { .. } => err("truncated"),
+        other => err(&other.to_string()),
+    })?;
+    let orientation = last_exif(&head.resources).map(crate::exif::summarize).unwrap_or_default().orientation.unwrap_or(1);
     Ok((width as u32, height as u32, orientation))
 }
 
@@ -292,55 +236,17 @@ fn zeroed<T: Clone + Default>(len: usize, too_large: impl Fn() -> Error) -> Resu
     Ok(v)
 }
 
-/// PackBits: decode one row into `row` (pre-zeroed, so short run data leaves zero padding).
-/// A run that would write past the end of the row is an error; trailing bytes are ignored.
-fn unpackbits(mut src: &[u8], row: &mut [u8]) -> Result<()> {
-    let mut at = 0;
-    while at < row.len() {
-        let Some((&h, rest)) = src.split_first() else { break };
-        src = rest;
-        let h = h as i8;
-        if h >= 0 {
-            let n = h as usize + 1;
-            let lit = src.get(..n).unwrap_or(src);
-            let dst = row.get_mut(at..at + lit.len()).ok_or_else(|| err("RLE row overruns its width"))?;
-            dst.copy_from_slice(lit);
-            at += lit.len();
-            src = src.get(n..).unwrap_or(&[]);
-        } else if h != -128 {
-            let n = (1 - h as isize) as usize;
-            let Some((&b, rest)) = src.split_first() else { break };
-            src = rest;
-            row.get_mut(at..at + n).ok_or_else(|| err("RLE row overruns its width"))?.fill(b);
-            at += n;
-        }
-    }
-    Ok(())
+#[cfg(test)]
+fn unpackbits(src: &[u8], row: &mut [u8]) -> Result<()> {
+    craft_psd::merged::unpackbits(src, row).map_err(|error| err(&error.to_string()))
 }
 
-fn resources(mut b: &[u8]) -> (Option<Vec<u8>>, Option<Vec<u8>>, Option<String>) {
-    let (mut icc, mut exif, mut xmp) = (None, None, None);
-    while b.len() >= 12 && &b[0..4] == b"8BIM" {
-        let id = u16::from_be_bytes([b[4], b[5]]);
-        let name_len = b[6] as usize;
-        let name_total = (1 + name_len + 1) & !1;
-        let p = 6 + name_total;
-        if p + 4 > b.len() {
-            break;
-        }
-        let size = u32::from_be_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]]) as usize;
-        let start = p + 4;
-        let Some(data) = start.checked_add(size).and_then(|end| b.get(start..end)) else { break };
-        match id {
-            1039 => icc = Some(data.to_vec()),
-            1058 => exif = Some(if data.starts_with(b"Exif\0\0") { data[6..].to_vec() } else { data.to_vec() }),
-            1060 => xmp = Some(String::from_utf8_lossy(data).trim_end_matches('\0').to_string()),
-            _ => {}
-        }
-        let next = start + ((size + 1) & !1);
-        b = b.get(next..).unwrap_or(&[]);
-    }
-    (icc, exif, xmp)
+fn last_resource(resources: &[ImageResource], id: u16) -> Option<&[u8]> {
+    resources.iter().rfind(|resource| resource.id == id).map(|resource| resource.data.as_slice())
+}
+
+fn last_exif(resources: &[ImageResource]) -> Option<&[u8]> {
+    last_resource(resources, ids::EXIF).map(|data| data.strip_prefix(b"Exif\0\0").unwrap_or(data))
 }
 
 #[cfg(test)]
@@ -388,8 +294,8 @@ mod tests {
 
     #[test]
     fn huge_rle_with_truncated_count_table_is_rejected_before_allocating() {
-        // 1 × 2^30 px, 56 channels: the row table alone would be 56 Gi entries; the file has 4 bytes.
-        let mut b = header(56, 1, 1 << 30, 32, 3, 1);
+        // 1 × 300 000 px, 56 channels: the row table alone would be 16.8 M entries; the file has 4 bytes.
+        let mut b = header(56, 1, 300_000, 32, 3, 1);
         b.extend_from_slice(&[0, 0, 0, 0]);
         let e = decode(&b, &DecodeOptions::default()).unwrap_err();
         assert!(matches!(e, Error::Malformed(_, ref m) if m == "truncated"), "{e:?}");
@@ -397,16 +303,39 @@ mod tests {
 
     #[test]
     fn huge_rle_of_empty_rows_is_rejected_before_allocating() {
-        // 2^30 × 1 px RGB at 32 bits: every row count is 0, which used to zero-pad 3 × 4 GiB.
-        let mut b = header(3, 1 << 30, 1, 32, 3, 1);
+        // 300 000 × 1 px RGB at 32 bits: every row count is 0, which used to zero-pad 3 × 1.2 MB.
+        let mut b = header(3, 300_000, 1, 32, 3, 1);
         b.extend_from_slice(&[0; 6]);
         let e = decode(&b, &DecodeOptions::default()).unwrap_err();
         assert!(matches!(e, Error::Malformed(_, ref m) if m.contains("too short")), "{e:?}");
-        // 1 Gpx RGB 8-bit whose (plausible) row counts claim more data than the file holds.
-        let mut b = header(3, 1 << 20, 1 << 10, 8, 3, 1);
+        // 0.27 Gpx RGB 8-bit whose (plausible) row counts claim more data than the file holds.
+        let mut b = header(3, 1 << 18, 1 << 10, 8, 3, 1);
         b.extend_from_slice(&[0xFF; 3 * 1024 * 2]);
         let e = decode(&b, &DecodeOptions::default()).unwrap_err();
         assert!(matches!(e, Error::Malformed(_, ref m) if m == "truncated"), "{e:?}");
+    }
+
+    #[test]
+    fn a_damaged_resource_section_is_left_out() {
+        // a resource section of 4 bytes that is not an `8BIM` record: the picture decodes without it
+        let mut b = header(3, 1, 1, 8, 3, 0);
+        b[30..34].copy_from_slice(&4u32.to_be_bytes());
+        b.splice(34..34, *b"JUNK");
+        b.extend_from_slice(&[1, 2, 3]);
+        let d = decode(&b, &DecodeOptions::default()).unwrap();
+        assert_eq!((d.width, d.height, d.icc.is_none()), (1, 1, true));
+        assert_eq!(super::header(&b).unwrap(), (1, 1, 1));
+    }
+
+    #[test]
+    fn a_damaged_resource_section_over_the_pixel_limit_is_too_large() {
+        // the size refusal comes before (and instead of) the copy without the resources
+        let mut b = header(3, 4, 4, 8, 3, 0);
+        b[30..34].copy_from_slice(&4u32.to_be_bytes());
+        b.splice(34..34, *b"JUNK");
+        let opts = DecodeOptions { max_pixels: 15, ..DecodeOptions::default() };
+        let e = decode(&b, &opts).unwrap_err();
+        assert!(matches!(e, Error::TooLarge(4, 4)), "{e:?}");
     }
 
     #[test]
@@ -433,5 +362,296 @@ mod tests {
         let p = d.image.get(1, 1);
         let q = d.image.get(0, 0);
         assert!(p[0] > 0.0 && (p[0] - q[0]).abs() < 1e-6, "{p:?}");
+    }
+    #[test]
+    fn packbits_round_trips() {
+        let rows: [&[u8]; 6] = [&[], &[7], &[1, 1], &[1, 2, 3, 3, 3, 4, 5, 5], &[9; 300], &(0..=255u8).cycle().take(700).collect::<Vec<_>>()];
+        for row in rows {
+            let mut enc = Vec::new();
+            craft_psd::compression::packbits::encode(row, &mut enc);
+            let mut out = vec![0u8; row.len()];
+            unpackbits(&enc, &mut out).unwrap();
+            assert_eq!(out, row);
+        }
+    }
+
+    #[test]
+    fn flat_psd_round_trips_8_and_16_bit() {
+        let icc = crate::icc::write_named(crate::NamedSpace::AdobeRgb);
+        let meta = EncodeMeta { icc: Some(&icc), xmp: Some("<x:xmpmeta/>"), ppi: Some(300), ..Default::default() };
+        // 8-bit RGBA (alpha dropped), 5 × 3 with a flat run and a gradient
+        let px: Vec<u8> = (0..15u8).flat_map(|i| [i * 10, if i < 8 { 200 } else { i }, 255 - i, 255]).collect();
+        let b = encode(&EncodeImage::new(5, 3, 4, Samples::U8(&px)), &meta).unwrap();
+        assert_eq!(super::header(&b).unwrap(), (5, 3, 1));
+        let d = decode(&b, &DecodeOptions::default()).unwrap();
+        assert_eq!((d.width, d.height), (5, 3));
+        assert_eq!(d.icc.as_deref(), Some(&icc[..]), "the ICC profile is kept");
+        assert_eq!(d.xmp.as_deref(), Some("<x:xmpmeta/>"));
+        // 16-bit RGB, raw planes: the samples come back exactly
+        let px16: Vec<u16> = (0..4 * 2 * 3).map(|i| (i as u16) * 2731).collect();
+        let b = encode(&EncodeImage::new(4, 2, 3, Samples::U16(&px16)), &meta).unwrap();
+        assert_eq!(&b[22..24], &16u16.to_be_bytes());
+        let mut r = Rd { b: &b, p: 26 };
+        let cm = r.u32().unwrap() as usize;
+        r.take(cm).unwrap();
+        let res = r.u32().unwrap() as usize;
+        r.take(res).unwrap();
+        assert_eq!(r.u32().unwrap(), 0, "no layers");
+        assert_eq!(r.u16().unwrap(), 0, "16-bit planes are raw");
+        let red: Vec<u16> = (0..8).map(|_| r.u16().unwrap()).collect();
+        assert_eq!(red, px16.iter().step_by(3).copied().collect::<Vec<_>>());
+        assert!(decode(&b, &DecodeOptions::default()).is_ok());
+        // gray 16-bit
+        let g = encode(&EncodeImage::new(2, 2, 1, Samples::U16(&[0, 1000, 40000, 65535])), &EncodeMeta::default()).unwrap();
+        assert_eq!((&g[12..14], &g[24..26]), (&1u16.to_be_bytes()[..], &1u16.to_be_bytes()[..]), "one channel, grayscale mode");
+        assert!(decode(&g, &DecodeOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn flat_psd_refuses_what_it_cannot_hold() {
+        let e = encode(&EncodeImage::new(1, 1, 3, Samples::F32(&[0.5; 3])), &EncodeMeta::default()).unwrap_err();
+        assert!(e.to_string().contains("float"), "{e}");
+        let e = encode(&EncodeImage::new(MAX_SIDE + 1, 1, 1, Samples::U8(&vec![0; MAX_SIDE as usize + 1])), &EncodeMeta::default()).unwrap_err();
+        assert!(e.to_string().contains("TIFF"), "{e}");
+    }
+
+    #[test]
+    fn public_psd_and_psb_recovery_matches_empty_resources() {
+        for (version, compression) in [(1, 0), (2, 1)] {
+            let metadata = recovery_metadata();
+            let mut damaged_resources = metadata;
+            damaged_resources.extend_from_slice(b"JUNK");
+            let damaged = recovery_image(version, compression, &damaged_resources);
+            let control = recovery_image(version, compression, &[]);
+            let recovered = crate::decode(&damaged, DecodeOptions::default()).unwrap();
+            let expected = crate::decode(&control, DecodeOptions::default()).unwrap();
+            assert_recovery_pixels(&recovered, &expected);
+            assert!(recovered.icc.is_none());
+            assert!(recovered.exif.is_none());
+            assert!(recovered.xmp.is_none());
+            assert_eq!(recovered.orientation, 1);
+            assert_eq!(recovered.alpha.as_ref().unwrap().data, [64.0 / 255.0, 1.0]);
+            assert_eq!(crate::read_header(&damaged).unwrap(), crate::read_header(&control).unwrap());
+        }
+    }
+
+    #[test]
+    fn public_psd_and_psb_keep_valid_metadata() {
+        let icc = crate::icc::write_named(crate::NamedSpace::AdobeRgb);
+        for (version, compression) in [(1, 0), (2, 1)] {
+            let bytes = recovery_image(version, compression, &recovery_metadata());
+            let decoded = crate::decode(&bytes, DecodeOptions::default()).unwrap();
+            assert_eq!(decoded.icc.as_deref(), Some(icc.as_slice()));
+            assert_eq!(decoded.exif.as_deref(), Some(recovery_exif().as_slice()));
+            assert_eq!(decoded.xmp.as_deref(), Some("<x:xmpmeta/>"));
+            assert_eq!(decoded.orientation, 6);
+            let header = crate::read_header(&bytes).unwrap();
+            assert_eq!((header.width, header.height, header.orientation), (2, 1, 6));
+            assert_eq!((decoded.width, decoded.height, decoded.bit_depth, decoded.has_alpha), (2, 1, 8, true));
+        }
+    }
+
+    #[test]
+    fn public_psd_recovery_preserves_size_and_framing_errors() {
+        for version in [1, 2] {
+            let mut oversized = recovery_image(version, 0, b"JUNK");
+            oversized[14..18].copy_from_slice(&4u32.to_be_bytes());
+            oversized[18..22].copy_from_slice(&4u32.to_be_bytes());
+            let options = DecodeOptions { max_pixels: 15, ..DecodeOptions::default() };
+            assert!(matches!(crate::decode(&oversized, options), Err(Error::TooLarge(4, 4))));
+
+            let mut beyond_eof = recovery_image(version, 0, b"JUNK");
+            beyond_eof[30..34].copy_from_slice(&u32::MAX.to_be_bytes());
+            assert_public_open_error(&beyond_eof);
+
+            let mut truncated_layer = recovery_image(version, 0, b"JUNK");
+            truncated_layer.truncate(34 + 4 + if version == 2 { 7 } else { 3 });
+            assert_public_open_error(&truncated_layer);
+
+            let mut truncated_compression = recovery_image(version, 0, b"JUNK");
+            truncated_compression.truncate(truncated_compression.len() - 9);
+            assert_public_open_error(&truncated_compression);
+
+            let mut valid_resources_broken_tail = recovery_image(version, 0, &recovery_metadata());
+            valid_resources_broken_tail.truncate(valid_resources_broken_tail.len() - 9);
+            assert_public_open_error(&valid_resources_broken_tail);
+
+            // Huge declared dimensions with damaged resources must fail on pixel limit before allocating.
+            let mut huge = recovery_image(version, 0, b"JUNK");
+            huge[14..18].copy_from_slice(&1_000_000u32.to_be_bytes());
+            huge[18..22].copy_from_slice(&1_000_000u32.to_be_bytes());
+            assert!(matches!(crate::decode(&huge, DecodeOptions::default()), Err(Error::TooLarge(1_000_000, 1_000_000))));
+        }
+    }
+
+    #[test]
+    fn public_psd_and_psb_keep_complete_final_resource_without_pad() {
+        let odd_xmp = "<x:xmpmeta/> ";
+        let padded_resources = recovery_metadata_with_xmp(odd_xmp);
+        let mut unpadded_resources = padded_resources.clone();
+        assert_eq!(unpadded_resources.pop(), Some(0));
+
+        for (version, compression) in [(1, 0), (2, 1)] {
+            let padded = recovery_image(version, compression, &padded_resources);
+            let unpadded = recovery_image(version, compression, &unpadded_resources);
+            let expected = crate::decode(&padded, DecodeOptions::default()).unwrap();
+            let decoded = crate::decode(&unpadded, DecodeOptions::default()).unwrap();
+
+            assert_recovery_pixels(&decoded, &expected);
+            assert_eq!(decoded.icc, expected.icc);
+            assert!(decoded.icc.is_some());
+            assert_eq!(decoded.exif, expected.exif);
+            assert_eq!(decoded.xmp.as_deref(), Some(odd_xmp));
+            assert_eq!(decoded.orientation, 6);
+            assert_eq!(crate::read_header(&unpadded).unwrap(), crate::read_header(&padded).unwrap());
+        }
+    }
+
+    #[test]
+    fn public_psd_and_psb_recover_truncated_resource() {
+        let mut truncated_resource = recovery_metadata();
+        // Resource id 1039 with declared length 4, truncated to 2 bytes inside the section.
+        truncated_resource.extend_from_slice(b"8BIM");
+        truncated_resource.extend_from_slice(&1039u16.to_be_bytes());
+        truncated_resource.extend_from_slice(&[0, 0]);
+        truncated_resource.extend_from_slice(&4u32.to_be_bytes());
+        truncated_resource.extend_from_slice(&[1, 2]);
+
+        for (version, compression) in [(1, 0), (2, 1)] {
+            let control = recovery_image(version, compression, &[]);
+            let expected = crate::decode(&control, DecodeOptions::default()).unwrap();
+            let expected_header = crate::read_header(&control).unwrap();
+            let damaged = recovery_image(version, compression, &truncated_resource);
+            let recovered = crate::decode(&damaged, DecodeOptions::default()).unwrap();
+
+            assert_recovery_pixels(&recovered, &expected);
+            assert!(recovered.icc.is_none());
+            assert!(recovered.exif.is_none());
+            assert!(recovered.xmp.is_none());
+            assert_eq!(recovered.orientation, 1);
+            assert_eq!(crate::read_header(&damaged).unwrap(), expected_header);
+        }
+    }
+
+    #[test]
+    fn public_psd_recovery_keeps_selected_plane_and_probe_validation_distinct() {
+        for (version, compression) in [(1, 0), (2, 1)] {
+            let mut bytes = recovery_image(version, compression, b"JUNK");
+            // Four channels remain declared, but a positive layer count makes the last unused.
+            let layer_start = 38 + if version == 2 { 8 } else { 4 };
+            let count_at = layer_start + if version == 2 { 8 } else { 4 };
+            bytes[count_at..count_at + 2].copy_from_slice(&1i16.to_be_bytes());
+            bytes.truncate(bytes.len() - if compression == 0 { 2 } else { 3 });
+            let decoded = crate::decode(&bytes, DecodeOptions::default()).unwrap();
+            assert!(!decoded.has_alpha);
+            assert!(matches!(crate::read_header(&bytes), Err(Error::Malformed(Format::Psd, ref message)) if message == "truncated"));
+
+            // A used color plane missing after recovery opens keeps the downstream error.
+            bytes.pop();
+            assert!(
+                matches!(crate::decode(&bytes, DecodeOptions::default()), Err(Error::Malformed(Format::Psd, ref message)) if message == "truncated")
+            );
+        }
+    }
+
+    fn assert_public_open_error(bytes: &[u8]) {
+        let expected = open_exact(bytes, &DecodeOptions::default()).err().unwrap().to_string();
+        assert_eq!(crate::decode(bytes, DecodeOptions::default()).unwrap_err().to_string(), expected);
+        assert_eq!(crate::read_header(bytes).unwrap_err().to_string(), expected);
+    }
+
+    fn assert_recovery_pixels(actual: &Decoded, expected: &Decoded) {
+        assert_eq!(actual.image, expected.image);
+        assert_eq!(actual.alpha, expected.alpha);
+        assert_eq!(actual.space, expected.space);
+        assert_eq!((actual.width, actual.height, actual.source_width, actual.source_height), (2, 1, 2, 1));
+        assert_eq!((actual.bit_depth, actual.float, actual.has_alpha, actual.grayscale, actual.cmyk), (8, false, true, false, false));
+    }
+
+    fn recovery_image(version: u16, compression: u16, resources: &[u8]) -> Vec<u8> {
+        let mut bytes = header(4, 2, 1, 8, 3, 0);
+        bytes.truncate(30);
+        bytes[4..6].copy_from_slice(&version.to_be_bytes());
+        bytes.extend_from_slice(&(resources.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(resources);
+        if version == 2 {
+            bytes.extend_from_slice(&10u64.to_be_bytes());
+            bytes.extend_from_slice(&2u64.to_be_bytes());
+        } else {
+            bytes.extend_from_slice(&6u32.to_be_bytes());
+            bytes.extend_from_slice(&2u32.to_be_bytes());
+        }
+        bytes.extend_from_slice(&(-1i16).to_be_bytes());
+        bytes.extend_from_slice(&compression.to_be_bytes());
+        let planes = [[10, 20], [30, 40], [50, 60], [64, 255]];
+        if compression == 1 {
+            for _ in planes {
+                if version == 2 {
+                    bytes.extend_from_slice(&3u32.to_be_bytes());
+                } else {
+                    bytes.extend_from_slice(&3u16.to_be_bytes());
+                }
+            }
+        }
+        for plane in planes {
+            if compression == 1 {
+                bytes.push(1);
+            }
+            bytes.extend_from_slice(&plane);
+        }
+        bytes
+    }
+
+    fn recovery_metadata() -> Vec<u8> {
+        recovery_metadata_with_xmp("<x:xmpmeta/>")
+    }
+
+    fn recovery_metadata_with_xmp(xmp: &str) -> Vec<u8> {
+        let mut resources = Vec::new();
+        let icc = crate::icc::write_named(crate::NamedSpace::AdobeRgb);
+        let exif = recovery_exif();
+        for (id, payload) in [(1039u16, icc.as_slice()), (1058, exif.as_slice()), (1060, xmp.as_bytes())] {
+            append_resource(&mut resources, id, payload);
+        }
+        resources
+    }
+
+    fn append_resource(resources: &mut Vec<u8>, id: u16, payload: &[u8]) {
+        resources.extend_from_slice(b"8BIM");
+        resources.extend_from_slice(&id.to_be_bytes());
+        resources.extend_from_slice(&[0, 0]);
+        resources.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        resources.extend_from_slice(payload);
+        if payload.len() % 2 == 1 {
+            resources.push(0);
+        }
+    }
+
+    #[test]
+    fn psd_header_and_decode_keep_last_resource_metadata() {
+        let mut resources = recovery_metadata_with_xmp("<first/>");
+        let icc = crate::icc::write_named(crate::NamedSpace::DisplayP3);
+        let mut exif = recovery_exif();
+        exif[18] = 3;
+        let prefixed_exif = [b"Exif\0\0".as_slice(), exif.as_slice()].concat();
+        append_resource(&mut resources, ids::ICC_PROFILE, &icc);
+        append_resource(&mut resources, ids::EXIF, &prefixed_exif);
+        append_resource(&mut resources, ids::XMP, b"<last>\xff</last>\0\0");
+
+        for (version, compression) in [(1, 0), (2, 1)] {
+            let bytes = recovery_image(version, compression, &resources);
+            let header = crate::read_header(&bytes).unwrap();
+            let decoded = crate::decode(&bytes, DecodeOptions::default()).unwrap();
+            assert_eq!((header.width, header.height, header.orientation), (2, 1, 3));
+            assert_eq!(decoded.orientation, header.orientation);
+            assert_eq!(decoded.exif.as_deref(), Some(exif.as_slice()));
+            assert_eq!(decoded.icc.as_deref(), Some(icc.as_slice()));
+            assert_eq!(decoded.xmp.as_deref(), Some("<last>\u{fffd}</last>"));
+        }
+    }
+
+    fn recovery_exif() -> Vec<u8> {
+        // Little-endian TIFF with one inline SHORT orientation entry.
+        vec![b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]
     }
 }

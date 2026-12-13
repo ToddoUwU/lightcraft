@@ -16,7 +16,7 @@ use std::sync::{Arc, Weak};
 use lightcraft_engine::catalog::Source;
 use lightcraft_engine::develop::{DevelopSettings, EmbeddedLens};
 use lightcraft_engine::media::{DecodedSource, MediaCache, RenderJob, SourceLevel, SourceRef};
-use lightcraft_engine::pipeline::{Quality, RenderRequest, Rendered, SourceInfo, StageCache};
+use lightcraft_engine::pipeline::{OutputSpace, Quality, RenderRequest, Rendered, SourceInfo, StageCache};
 use lightcraft_preview::{Hash128, Lru, PreviewCache};
 use serde::{Deserialize, Serialize};
 
@@ -33,12 +33,20 @@ pub struct WireJob {
     pub origin: Source,
     /// Decode the source at most this long.
     pub max_edge: usize,
+    /// Resize an already decoded source exactly as the engine's cached-source path does.
+    #[serde(default)]
+    pub fit_edge: Option<usize>,
     pub raw: bool,
     #[serde(default)]
     pub relative_wb: bool,
+    #[serde(default)]
+    pub legacy_relative_wb: bool,
     pub as_shot_temp: f64,
     pub as_shot_tint: f64,
     pub lens: Option<EmbeddedLens>,
+    /// The original's long edge (`SourceInfo::native_long`).
+    #[serde(default)]
+    pub native_long: Option<usize>,
     pub settings: Arc<DevelopSettings>,
     pub max_w: usize,
     pub max_h: usize,
@@ -56,6 +64,12 @@ pub struct WireJob {
     /// Render only this window `[x, y, w, h]` of the output `max_w × max_h` describes (a zoomed view).
     #[serde(default)]
     pub window: Option<[usize; 4]>,
+    #[serde(default)]
+    pub curve_input: Option<lightcraft_engine::pipeline::curve_input::CurveInput>,
+    /// The colour space to render into (the scopes' render may ask for another than sRGB); sRGB for a job sent
+    /// before the field existed.
+    #[serde(default)]
+    pub space: OutputSpace,
 }
 
 impl WireJob {
@@ -63,6 +77,7 @@ impl WireJob {
     pub fn from_job(job: &RenderJob, thumb_cached: bool, view: &str) -> WireJob {
         let max_edge = match &job.source {
             SourceRef::Demo { max_edge, .. } | SourceRef::File { max_edge, .. } => *max_edge,
+            SourceRef::Fit { from, .. } => from.image.width.max(from.image.height),
             SourceRef::Loaded(img) => img.image.width.max(img.image.height),
             SourceRef::Smart { .. } => 2560,
         };
@@ -72,11 +87,17 @@ impl WireJob {
             level: job.level,
             origin: job.origin.clone(),
             max_edge,
+            fit_edge: match &job.source {
+                SourceRef::Fit { max_edge, .. } => Some(*max_edge),
+                _ => None,
+            },
             raw: job.info.raw,
             relative_wb: job.info.relative_wb,
+            legacy_relative_wb: job.info.legacy_relative_wb,
             as_shot_temp: job.info.as_shot_temp,
             as_shot_tint: job.info.as_shot_tint,
             lens: job.info.lens,
+            native_long: job.info.native_long,
             settings: job.settings.clone(),
             max_w: job.request.max_w,
             max_h: job.request.max_h,
@@ -87,6 +108,8 @@ impl WireJob {
             stages: job.stages.is_some().then(|| view.to_string()),
             overlay: job.request.overlay.to_parts(),
             window: job.request.window.map(|w| [w.x, w.y, w.w, w.h]),
+            curve_input: job.curve_input,
+            space: job.request.space,
         }
     }
 
@@ -97,6 +120,8 @@ impl WireJob {
             as_shot_tint: self.as_shot_tint,
             lens: self.lens,
             relative_wb: self.relative_wb,
+            legacy_relative_wb: self.legacy_relative_wb,
+            native_long: self.native_long,
             ..Default::default()
         }
     }
@@ -105,21 +130,39 @@ impl WireJob {
         RenderRequest {
             max_w: self.max_w,
             max_h: self.max_h,
+            exact_size: false,
             quality: if self.draft { Quality::Draft } else { Quality::Full },
             apply_crop: self.apply_crop,
             overlay: lightcraft_engine::pipeline::Overlay::from_parts(self.overlay.0, self.overlay.1),
-            // workers render previews (exports run in-process)
-            space: lightcraft_engine::pipeline::OutputSpace::Srgb,
+            // (previews are sRGB; the scopes' render is in the space they measure in. Exports run in-process)
+            space: self.space,
             depth: lightcraft_engine::pipeline::OutputDepth::U8,
             proof: None,
             window: self.window.map(|[x, y, w, h]| lightcraft_engine::pipeline::PixelWindow { x, y, w, h }),
+            display: None,
+            downscale: lightcraft_engine::pipeline::Downscale::Smooth,
         }
+    }
+
+    /// The photo's profile chosen by hand, which its raw is decoded with ([`lightcraft_engine::media::RawDecode::lens`]).
+    fn chosen_lens(&self) -> Option<EmbeddedLens> {
+        self.lens.filter(|l| l.source == lightcraft_engine::develop::LensSource::Chosen)
     }
 
     /// Identifies the decoded source this job needs.
     fn source_key(&self) -> String {
         match &self.origin {
-            Source::File { path } => format!("{}:{:?}:{}:{path}", self.cache_generation, self.source_identity, self.max_edge),
+            Source::File { path } => {
+                // (a profile chosen by hand is part of the decode: the camera look is fitted with it)
+                let chosen = format!("{:?}", self.chosen_lens());
+                format!(
+                    "{}:{:?}:{}:{}:{chosen}:{path}",
+                    self.cache_generation,
+                    self.source_identity,
+                    self.max_edge,
+                    self.settings.removes_hot_pixels()
+                )
+            }
             Source::Demo { scene } => format!("{}:{:?}:{}:demo:{scene}", self.cache_generation, self.source_identity, self.max_edge),
         }
     }
@@ -171,8 +214,11 @@ impl WorkerCore {
             None => {
                 let src = match (&job.origin, original) {
                     (Source::File { .. }, Some(bytes)) => {
-                        let (image, info) = lightcraft_engine::files::load_bytes(bytes, job.max_edge)?;
-                        DecodedSource::new(Arc::new(image), Some(info))
+                        let outliers = job.settings.removes_hot_pixels();
+                        let lens = job.chosen_lens();
+                        let with = lightcraft_engine::media::RawDecode { dcp: None, outliers, lens: lens.as_ref() };
+                        let (image, info) = lightcraft_engine::files::load_bytes_decoded(bytes, job.max_edge, with)?;
+                        DecodedSource { outliers, lens, ..DecodedSource::new(Arc::new(image), Some(info)) }
                     }
                     (Source::File { path }, None) => return Err(format!("{path}: original not found in browser storage")),
                     (origin @ Source::Demo { .. }, _) => self.media.origin_ref(origin, job.max_edge).load_source()?,
@@ -182,14 +228,30 @@ impl WorkerCore {
                 src
             }
         };
+        let src = match job.fit_edge {
+            Some(max_edge) => SourceRef::Fit { from: Box::new(src), max_edge }.load_source()?,
+            None => src,
+        };
         let info = src.info_or(job.info());
-        Ok(match &job.stages {
+        if let Some(input) = job.curve_input {
+            let stages = job.stages.as_ref().map(|view| self.stages.entry(view.clone()).or_default().clone());
+            // (checks the brush budget at the diagnostic's own size, so an over-budget mask fails as below)
+            return lightcraft_engine::pipeline::curve_input::render(&src.image, &info, &job.settings, &job.request(), stages.as_deref(), input);
+        }
+        // an over-budget brush mask is an error for the caller, not a preview missing its later strokes
+        lightcraft_engine::pipeline::check_brush_budget(&src.image, &info, &job.settings, &job.request())?;
+        let mut rendered = match &job.stages {
             Some(view) => {
                 let st = self.stages.entry(view.clone()).or_default().clone();
                 lightcraft_engine::pipeline::render_cached(&src.image, &info, &job.settings, &job.request(), &st)
             }
             None => lightcraft_engine::pipeline::render(&src.image, &info, &job.settings, &job.request()),
-        })
+        };
+        // an HDR edit's histogram shows its HDR range (as on native)
+        if let Some(h) = lightcraft_engine::pipeline::hdr_histogram(&src.image, &info, &job.settings, &job.request()) {
+            rendered.histogram = h;
+        }
+        Ok(rendered)
     }
 }
 
@@ -228,7 +290,10 @@ impl ThumbIndex {
         self.entries.drain().map(|(key, _)| key).collect()
     }
     pub fn from_json(bytes: &[u8]) -> ThumbIndex {
-        let mut i: ThumbIndex = serde_json::from_slice(bytes).unwrap_or_default();
+        let mut i: ThumbIndex = serde_json::from_slice(bytes).unwrap_or_else(|e| {
+            log::warn!("thumbnail index is unreadable, starting empty: {e}");
+            ThumbIndex::default()
+        });
         i.total = i.entries.values().map(|e| e.0).sum();
         i
     }
@@ -331,10 +396,67 @@ impl CacheWatch {
     }
 }
 
+/// Hands out the positions that render workers will have in the main thread's worker list.
+/// A worker that fails to start gets no position, so the position a callback captures stays the
+/// index of its own worker in that list (#229).
+#[derive(Debug, Default)]
+pub struct WorkerSlots {
+    next: usize,
+}
+
+impl WorkerSlots {
+    /// The position the worker being started will have, if it comes up.
+    pub fn peek(&self) -> usize {
+        self.next
+    }
+
+    /// The worker at [`Self::peek`] came up and was added to the list.
+    pub fn commit(&mut self) {
+        self.next += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use lightcraft_engine::Session;
+
+    #[test]
+    fn curve_input_survives_the_worker_boundary_and_is_not_replaced_by_hdr_output() {
+        use lightcraft_engine::pipeline::curve_input::CurveInput;
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        s.execute("develop.curve", &serde_json::json!({"channel":"master", "points":[[0,0],[0.25,0.7],[1,1]]})).unwrap();
+        s.execute("develop.hdr", &serde_json::json!({"enabled":true})).unwrap();
+        let job = s.thumb_job(id, 128).unwrap().with_curve_input(CurveInput::Master);
+        let wire = WireJob::from_job(&job, false, "CurveHistogram");
+        let wire: WireJob = serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
+        assert_eq!(wire.curve_input, Some(CurveInput::Master));
+        assert!(wire.thumb.is_none());
+        let native = job.run().rendered.unwrap();
+        let remote = WorkerCore::default().render(&wire, None).unwrap();
+        assert_eq!(native.histogram, remote.histogram);
+        assert_eq!(native.image, remote.image);
+        assert!(remote.histogram.hdr.is_none(), "the backdrop's axes stay 0..1 for the preview rendition");
+        let mut old = serde_json::to_value(&wire).unwrap();
+        old.as_object_mut().unwrap().remove("curve_input");
+        assert!(serde_json::from_value::<WireJob>(old).unwrap().curve_input.is_none());
+    }
+
+    // Issue #229: a failed worker attempt must not shift the positions of the workers after it
+    #[test]
+    fn a_failed_worker_attempt_leaves_no_gap_in_the_slots() {
+        let mut slots = WorkerSlots::default();
+        let mut taken = Vec::new();
+        for attempt_ok in [false, true, true, true] {
+            let i = slots.peek();
+            if attempt_ok {
+                taken.push(i);
+                slots.commit();
+            }
+        }
+        assert_eq!(taken, vec![0, 1, 2]);
+    }
 
     #[test]
     fn clearing_index_changes_disk_namespace_and_survives_restart() {
@@ -375,6 +497,41 @@ mod tests {
         assert!(max.is_some_and(|m| m <= 3), "max channel difference {max:?}");
     }
 
+    /// Give `wire` a visible brush mask past its dab budget: ten far-flung strokes.
+    fn add_over_budget_brush(wire: &mut WireJob) {
+        use lightcraft_engine::develop::{BrushStroke, Mask, MaskComponent, MaskShape};
+        let points = serde_json::from_value(serde_json::json!([{"x": -4000.0, "y": 0.5}, {"x": 4000.0, "y": 0.5}])).unwrap();
+        let far = BrushStroke { points, size: 0.05, ..Default::default() };
+        let component = MaskComponent { name: None, op: Default::default(), invert: false, shape: MaskShape::Brush { strokes: vec![far; 10] } };
+        Arc::make_mut(&mut wire.settings).masks.push(Mask { visible: true, components: vec![component], ..Default::default() });
+    }
+
+    // an over-budget brush mask is an error for the caller, as on native
+    #[test]
+    fn an_over_budget_brush_mask_fails_the_render() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let mut wire = WireJob::from_job(&s.thumb_job(id, 128).unwrap(), false, "Thumb");
+        add_over_budget_brush(&mut wire);
+        let err = WorkerCore::default().render(&wire, None).err().unwrap_or_default();
+        assert!(err.contains("dabs"), "{err}");
+    }
+
+    // Review of #987: the Tone Curve's input sample fails too, at its own 256 px size, rather than
+    // sampling a mask that is missing its later strokes
+    #[test]
+    fn an_over_budget_brush_mask_fails_the_curve_input_render() {
+        use lightcraft_engine::pipeline::curve_input::{CurveInput, EDGE};
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let job = s.thumb_job(id, EDGE).unwrap().with_curve_input(CurveInput::Master);
+        let mut wire = WireJob::from_job(&job, false, "CurveHistogram");
+        assert_eq!(wire.curve_input, Some(CurveInput::Master));
+        add_over_budget_brush(&mut wire);
+        let err = WorkerCore::default().render(&wire, None).err().unwrap_or_default();
+        assert!(err.contains("dabs"), "{err}");
+    }
+
     // a job from before windows existed has none
     #[test]
     fn a_job_without_a_window_field_has_no_window() {
@@ -385,6 +542,29 @@ mod tests {
         v.as_object_mut().unwrap().remove("window");
         let old: WireJob = serde_json::from_value(v).unwrap();
         assert_eq!(old.request().window, None);
+    }
+
+    // Review of #5517: a scopes job in another colour space renders in it on a worker too, as in-process; a job sent
+    // before the field existed renders sRGB
+    #[test]
+    fn a_job_in_another_space_renders_in_it_on_a_worker() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let job = s.thumb_job(id, 128).unwrap().with_space(OutputSpace::DisplayP3);
+        let wire = WireJob::from_job(&job, false, "Scopes");
+        let wire: WireJob = serde_json::from_str(&serde_json::to_string(&wire).unwrap()).unwrap();
+        assert_eq!(wire.request().space, OutputSpace::DisplayP3);
+        let mut core = WorkerCore::default();
+        let p3 = core.render(&wire, None).unwrap();
+        // (the CPU reference, as `wire_job_renders_like_the_engine` uses)
+        let source = job.source.load_source().unwrap();
+        let native = lightcraft_engine::pipeline::render(&source.image, &source.info_or(job.info), &job.settings, &job.request);
+        assert_eq!(p3.image.data, native.image.data, "rendered in Display P3, as in-process");
+        let mut old = serde_json::to_value(&wire).unwrap();
+        old.as_object_mut().unwrap().remove("space");
+        let old: WireJob = serde_json::from_value(old).unwrap();
+        assert_eq!(old.request().space, OutputSpace::Srgb);
+        assert_ne!(core.render(&old, None).unwrap().image.data, p3.image.data, "sRGB is another rendering");
     }
 
     #[test]
@@ -401,7 +581,11 @@ mod tests {
         let mut core = WorkerCore::default();
         assert_eq!(core.needs_original(&wire), None, "demo scenes are generated");
         let a = core.render(&wire, None).unwrap();
-        let b = job.run().rendered.unwrap();
+        // The worker uses the CPU. A native thumbnail job may use an already initialized GPU,
+        // so exact serialization parity must use the engine's CPU reference (#3778), regardless
+        // of test order. The window test above separately checks native CPU/GPU equivalence.
+        let source = job.source.load_source().unwrap();
+        let b = lightcraft_engine::pipeline::render(&source.image, &source.info_or(job.info), &job.settings, &job.request);
         assert_eq!((a.image.width, a.image.height), (b.image.width, b.image.height));
         assert_eq!(a.image.data, b.image.data);
         assert_eq!(a.histogram, b.histogram);
@@ -418,11 +602,14 @@ mod tests {
             level: SourceLevel::Thumb,
             origin,
             max_edge: 512,
+            fit_edge: None,
             raw: false,
             relative_wb: false,
+            legacy_relative_wb: false,
             as_shot_temp: 6500.0,
             as_shot_tint: 0.0,
             lens: None,
+            native_long: None,
             settings: Arc::new(DevelopSettings::default()),
             max_w: 32,
             max_h: 32,
@@ -433,6 +620,8 @@ mod tests {
             stages: Some("Main".into()),
             overlay: (0, 0.0),
             window: None,
+            curve_input: None,
+            space: OutputSpace::Srgb,
         };
         let mut core = WorkerCore::default();
         assert_eq!(core.needs_original(&job).as_deref(), Some(hash.as_str()));
@@ -470,7 +659,7 @@ mod tests {
             }
         };
         frame(&mut watch, &mut index); // an empty filtered view: no render request yet
-        cache.clear(); // File ▸ Clear Preview Cache
+        cache.clear(); // File ▸ Discard Preview Cache
         frame(&mut watch, &mut index);
         // the filter is removed: the first thumbnail request (`Workers::try_start`)
         gone.extend(watch.observe(&cache, cache.generation(), &mut index));

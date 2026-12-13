@@ -7,13 +7,15 @@
 //! every face is cut from the same kind of box (the detector's, once the scan has looked at it), so faces are shown
 //! equally close. Only the rows on screen ask for a face render (the engine caches them, memory and disk).
 
-use egui::{Align2, Color32, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
+use craft::ui::buttons::Button;
+use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::primitives::IconSpec;
+use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lightcraft_catalog::Person;
 use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::theme::Tokens;
-use crate::widgets::register;
 
 const GAP: f32 = 14.0;
 pub(super) const PAD: f32 = 20.0;
@@ -69,13 +71,19 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         ui.painter().text(pos2(head.left() + PAD, head.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Named People"), t.semibold(15.0), t.text);
     // the person page last left (a face opened from it, or its back button): one click returns to it
     if let Some(last) = app.ui.last_person.clone().filter(|n| people.iter().any(|p| &p.name == n)) {
-        let label = fit(ui.painter(), &format!("{last} ›"), t.font(13.0), 240.0);
-        let width = ui.painter().layout_no_wrap(label.clone(), t.font(13.0), Color32::WHITE).size().x + 24.0;
+        let label = fit(ui.painter(), &last, t.font(13.0), 224.0);
+        let width = ui.painter().layout_no_wrap(label.clone(), t.font(13.0), Color32::WHITE).size().x + 44.0;
         let r = Rect::from_min_size(pos2(title.right() + 14.0, head.center().y - 12.0), vec2(width, 24.0));
-        let b = ui.put(r, egui::Button::new(RichText::new(label).font(t.font(13.0))).wrap_mode(egui::TextWrapMode::Extend));
-        register(ui.ctx(), "people:last", b.rect);
-        if b.on_hover_text(crate::i18n::tr("Back to this person")).clicked() {
-            let _ = app.run("view.person", json!({"name": last}));
+        let back = Button::new(label)
+            .id_salt("people:last")
+            .trailing_icon(IconSpec::glyph(&super::detail::host::IconGlyph(crate::icons::Icon::ChevronRight)))
+            .tooltip(crate::i18n::tr("Back to this person"))
+            .show_at(ui, r);
+        if super::detail::host::live(ui) {
+            crate::widgets::register_response("people:last", r, &back.response);
+            if back.clicked() {
+                let _ = app.run("view.person", json!({"name": last}));
+            }
         }
     }
     ui.painter().text(pos2(head.right() - PAD, head.center().y), Align2::RIGHT_CENTER, people.len().to_string(), t.font(13.0), t.text_dim);
@@ -152,43 +160,83 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     });
 }
 
+/// The badge on a person's picture: the full number of photos (the app has no digit-grouping helper, so counts elsewhere are plain too).
+fn badge_count(count: usize) -> String {
+    count.to_string()
+}
+
+/// "6110 photos", for what assistive tools announce.
+fn photo_count_text(count: usize) -> String {
+    crate::i18n::tr_format!("{n} photo{}", if count == 1 { "" } else { "s" }, n = count)
+}
+
 fn card(app: &mut LightcraftApp, ui: &mut egui::Ui, person: &Person, r: Rect, edge: f32, ppp: f32, selected: bool) {
     let t = Tokens::get(ui.ctx());
     let face = Rect::from_min_size(r.min, vec2(edge, edge));
-    let resp = ui.interact(r, egui::Id::new(("person-card", &person.name)), Sense::click());
-    register(ui.ctx(), format!("person:{}", person.name), r);
+    let resp = super::detail::host::target(
+        ui,
+        ("person-card", &person.name),
+        r,
+        super::detail::host::Target::new(format!("{}, {}", person.name, photo_count_text(person.count)))
+            .tooltip(crate::i18n::tr_format!("{} — show their photos", person.name)),
+    );
+    if super::detail::host::live(ui) {
+        crate::widgets::register_response(format!("person:{}", person.name), r, &resp);
+    }
     let view = app.session.face_view(person.photo, person.face);
     let p = ui.painter();
     p.rect_filled(face, 3.0, t.canvas);
     if let Some(job) = app.session.face_job(person.photo, view, (edge * ppp).ceil() as usize)
         && let Some(tex) = app.renderer.variant(job)
     {
-        p.image(tex.tex.id(), face, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        p.image(tex.id(), face, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     // how many photos they are in, on the picture
-    let count = if person.count > 999 { "999+".to_string() } else { person.count.to_string() };
-    let g = p.layout_no_wrap(count, t.font(11.5), Color32::WHITE);
-    let pill = Rect::from_min_size(pos2(face.right() - g.size().x - 14.0, face.bottom() - g.size().y - 11.0), g.size() + vec2(10.0, 6.0));
+    let g = p.layout_no_wrap(badge_count(person.count), t.font(11.5), Color32::WHITE);
+    let pill = Rect::from_min_size(
+        pos2((face.right() - g.size().x - 14.0).max(face.left() + 2.0), face.bottom() - g.size().y - 11.0),
+        g.size() + vec2(10.0, 6.0),
+    );
     p.rect_filled(pill, 4.0, Color32::from_black_alpha(175));
     p.galley(pill.min + vec2(5.0, 3.0), g, Color32::WHITE);
     if selected {
-        p.rect_stroke(face, 3.0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Outside);
+        super::grid::selection_ring(p, &t, face, lightcraft_engine::SelectionState::Active);
     } else if resp.hovered() {
         p.rect_stroke(face, 3.0, Stroke::new(1.0, t.text_dim), StrokeKind::Outside);
     }
     // a long name must not run past the card
     let name = fit(p, &person.name, t.semibold(13.0), edge);
     p.text(pos2(r.left() + 2.0, face.bottom() + 14.0), Align2::LEFT_CENTER, name, t.semibold(13.0), t.text);
-    let photos = crate::i18n::tr_format!("{n} photo{}", if person.count == 1 { "" } else { "s" }, n = person.count);
-    p.text(pos2(r.left() + 2.0, face.bottom() + 32.0), Align2::LEFT_CENTER, photos, t.font(12.0), t.text_dim);
-    if resp.on_hover_text(crate::i18n::tr_format!("{} — show their photos", person.name)).clicked() {
+    let full = person.name.clone();
+    super::detail::host::context_menu(ui, &resp, crate::i18n::tr("Person"), |ui| {
+        let row = craft::ui::menu::MenuItem::new(crate::i18n::tr("Rename Person…")).id_salt("personMenu:rename").show(ui);
+        if super::detail::host::live(ui) {
+            crate::widgets::register_response("personMenu:rename", row.response.rect, &row.response);
+            if row.ran {
+                open_rename(app, &full);
+            }
+        }
+    });
+    if resp.clicked() {
         let _ = app.run("view.person", json!({"name": person.name}));
     }
+}
+
+/// The Rename Person dialog, prefilled with the name the card shows.
+pub(crate) fn open_rename(app: &mut LightcraftApp, name: &str) {
+    app.ui.dialog = Some(crate::state::Dialog::RenamePerson { from: name.to_string(), to: name.to_string(), merge: false });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_badge_shows_the_full_count_not_a_capped_one() {
+        assert_eq!((badge_count(6110), badge_count(1), badge_count(999_999)), ("6110".to_string(), "1".to_string(), "999999".to_string()));
+        assert_eq!(photo_count_text(6110), "6110 photos");
+        assert_eq!(photo_count_text(1), "1 photo");
+    }
 
     #[test]
     fn faces_follow_the_thumbnail_slider_within_their_own_limits() {

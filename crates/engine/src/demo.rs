@@ -30,6 +30,16 @@ pub fn load(s: &mut Session) {
             creator: "LightCraft Demo".into(),
             ..Default::default()
         };
+        // one demo photo carries a camera focus point (as a Sony raw would), on the bloom's centre, so
+        // View ▸ Loupe Overlay ▸ Focus Point and Zoom to Focus Point can be tried without a camera file
+        if sc.name == "Cosmos bloom" {
+            p.meta.focus = Some(lightcraft_meta::FocusPoint {
+                rect: lightcraft_geom::Rect { x0: 0.42, y0: 0.433, x1: 0.50, y1: 0.487 },
+                mode: Some("AF-S".into()),
+                area: Some("Flexible Spot".into()),
+                tracking: None,
+            });
+        }
         p.rating = [0, 3, 4, 5, 2, 0, 4, 3][sc.id as usize % 8];
         p.flag = match sc.id % 6 {
             1 => Flag::Pick,
@@ -101,14 +111,15 @@ pub fn load(s: &mut Session) {
 /// functions, so a 24 MP demo original takes minutes of CPU time on a small machine (a 4-core CI
 /// VM). Each scene at each size is therefore generated once per process and shared:
 ///
-/// - concurrent requests wait for one generation (Before and After at 1:1 both load the
-///   original; sessions side by side, e.g. parallel tests, open the same photo);
+/// - one generation per scene and size, which concurrent requests wait for (Before and After at
+///   1:1 both load the original; sessions side by side, e.g. parallel tests, open the same photo;
+///   how it renders: [`generate`]);
 /// - the most recently used results are kept, up to [`scene_cache_limit`] bytes. They are the same
 ///   allocations the sessions' source caches hold, so they cost extra memory only once no session
 ///   holds them any more.
 ///
 /// Only demo photos use this; real files are decoded by their loader as before.
-pub(crate) fn scene_pixels(scene: &lightcraft_scenes::Scene, max_edge: usize) -> Arc<lightcraft_raster::Rgb32f> {
+pub(crate) fn scene_pixels(scene: &lightcraft_scenes::Scene, max_edge: usize) -> Result<Arc<lightcraft_raster::Rgb32f>, String> {
     let key = SceneKey { kind: scene.kind, seed: scene.seed, width: scene.width, height: scene.height, max_edge };
     let slot = {
         let mut c = scene_cache();
@@ -120,16 +131,150 @@ pub(crate) fn scene_pixels(scene: &lightcraft_scenes::Scene, max_edge: usize) ->
                 e.slot.clone()
             }
             None => {
-                let slot = Arc::new(std::sync::OnceLock::new());
+                let slot = Arc::new(SceneSlot::default());
                 c.entries.push(SceneEntry { key, slot: slot.clone(), used: tick });
                 slot
             }
         }
     };
-    // (no lock held while generating: other scenes and sizes are served meanwhile)
-    let pixels = slot.get_or_init(|| Arc::new(scene.render_fit(max_edge))).clone();
+    let pixels = slot.get_or_generate(|how| match how {
+        Render::Parallel => scene.render_fit(max_edge),
+        Render::Serial => scene.render_fit_serial(max_edge),
+    });
     trim_scene_cache(&mut scene_cache(), scene_cache_limit());
     pixels
+}
+
+/// How a generation renders (see [`generate`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Render {
+    /// On rayon threads that do nothing else.
+    Parallel,
+    /// On the calling thread alone, without rayon.
+    Serial,
+}
+
+const FAILED: &str = "the demo scene could not be generated";
+
+/// Render a scene for [`SceneSlot::get_or_generate`], so that it never needs a thread that waits
+/// for a generation. A rayon worker renders on its own thread alone: rendering in parallel, it
+/// would run queued jobs while it waits for rows other workers took, and one of them could ask for
+/// this very scene and wait for the generation further down its own stack (the faces scan's pool
+/// threads hung that way). That also keeps the work within the caller's pool and its limits (the
+/// scan's pace, `LIGHTCRAFT_FACE_THREADS`). Any other caller (the render workers, which are plain
+/// threads) renders in parallel on [`render_pool`], whose threads only ever render, and blocks
+/// without running other work meanwhile; where that pool can't be started it renders alone too.
+fn generate(render: impl FnOnce(Render) -> lightcraft_raster::Rgb32f + Send) -> lightcraft_raster::Rgb32f {
+    if rayon::current_thread_index().is_some() {
+        return render(Render::Serial);
+    }
+    match render_pool() {
+        Some(pool) => pool.install(|| render(Render::Parallel)),
+        None => render(Render::Serial),
+    }
+}
+
+/// The threads non-rayon callers' generations render on: rayon's default count (`RAYON_NUM_THREADS`,
+/// else the available parallelism), like the global pool they used before, without touching that
+/// pool (asking it for its size starts it, which panics where its threads can't start); `None`
+/// where this pool's threads can't start.
+fn render_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().thread_name(|i| format!("lc-demo-scene-{i}")).build().ok()).as_ref()
+}
+
+/// One scene at one size: generated once, then shared.
+#[derive(Default)]
+struct SceneSlot {
+    state: std::sync::Mutex<SlotState>,
+    /// Signalled when a generation ends.
+    ended: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct SlotState {
+    generation: Generation,
+    /// Generations started so far; the one running or last ended is number `started`.
+    started: u64,
+    /// Callers waiting for the generation running (for the tests).
+    waiting: usize,
+}
+
+#[derive(Default)]
+enum Generation {
+    #[default]
+    Empty,
+    Running,
+    Ready(Arc<lightcraft_raster::Rgb32f>),
+    /// The last generation failed (its render panicked); the next request tries again.
+    Failed,
+}
+
+impl SlotState {
+    /// Start a generation; its number.
+    fn start(&mut self) -> u64 {
+        self.started += 1;
+        self.generation = Generation::Running;
+        self.started
+    }
+
+    /// What came of generation `n`, once it has ended: its pixels, or an error when it failed
+    /// (even if a retry has started or finished since: callers get the outcome they waited for).
+    fn outcome(&self, n: u64) -> Option<Result<Arc<lightcraft_raster::Rgb32f>, String>> {
+        match &self.generation {
+            Generation::Running if self.started == n => None,
+            // pixels are kept for good once made, so only generation `n` itself can have made them
+            Generation::Ready(p) if self.started == n => Some(Ok(p.clone())),
+            _ => Some(Err(FAILED.into())),
+        }
+    }
+}
+
+impl SceneSlot {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SlotState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn ready(&self) -> Option<Arc<lightcraft_raster::Rgb32f>> {
+        match &self.lock().generation {
+            Generation::Ready(p) => Some(p.clone()),
+            _ => None,
+        }
+    }
+
+    /// The pixels `render` makes ([`generate`]), generated once: the first caller renders, with no
+    /// lock held, and later ones wait for its outcome. A render that panics is an error for the
+    /// callers of its generation, and the next request tries again.
+    fn get_or_generate(&self, render: impl FnOnce(Render) -> lightcraft_raster::Rgb32f + Send) -> Result<Arc<lightcraft_raster::Rgb32f>, String> {
+        let mut g = self.lock();
+        let n = match &g.generation {
+            Generation::Ready(p) => return Ok(p.clone()),
+            Generation::Running => {
+                let n = g.started;
+                g.waiting += 1;
+                let outcome = loop {
+                    if let Some(o) = g.outcome(n) {
+                        break o;
+                    }
+                    g = self.ended.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
+                };
+                g.waiting -= 1;
+                return outcome;
+            }
+            Generation::Empty | Generation::Failed => g.start(),
+        };
+        drop(g);
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| generate(render)));
+        let mut g = self.lock();
+        g.generation = match made {
+            Ok(pixels) => Generation::Ready(Arc::new(pixels)),
+            Err(_) => Generation::Failed,
+        };
+        let outcome = g.outcome(n).unwrap_or_else(|| Err(FAILED.into()));
+        drop(g);
+        self.ended.notify_all();
+        outcome
+    }
 }
 
 /// Bytes of generated scenes kept for reuse: half the memory budget (768 MB by default; enough
@@ -147,11 +292,9 @@ struct SceneKey {
     max_edge: usize,
 }
 
-type SceneSlot = Arc<std::sync::OnceLock<Arc<lightcraft_raster::Rgb32f>>>;
-
 struct SceneEntry {
     key: SceneKey,
-    slot: SceneSlot,
+    slot: Arc<SceneSlot>,
     used: u64,
 }
 
@@ -167,7 +310,7 @@ fn scene_cache() -> std::sync::MutexGuard<'static, SceneCache> {
 }
 
 fn scene_bytes(slot: &SceneSlot) -> usize {
-    slot.get().map_or(0, |img| img.data.len().saturating_mul(std::mem::size_of::<[f32; 3]>()))
+    slot.ready().map_or(0, |img| img.data.len().saturating_mul(std::mem::size_of::<[f32; 3]>()))
 }
 
 /// Drop the least recently used generated scenes until the rest fit in `limit` bytes. Scenes still
@@ -178,7 +321,7 @@ fn trim_scene_cache(c: &mut SceneCache, limit: usize) {
         if total <= limit {
             return;
         }
-        let Some(i) = c.entries.iter().enumerate().filter(|(_, e)| e.slot.get().is_some()).min_by_key(|(_, e)| e.used).map(|(i, _)| i) else {
+        let Some(i) = c.entries.iter().enumerate().filter(|(_, e)| e.slot.ready().is_some()).min_by_key(|(_, e)| e.used).map(|(i, _)| i) else {
             return;
         };
         c.entries.swap_remove(i);
@@ -186,53 +329,4 @@ fn trim_scene_cache(c: &mut SceneCache, limit: usize) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn small_scene() -> lightcraft_scenes::Scene {
-        lightcraft_scenes::demo_library().swap_remove(0)
-    }
-
-    #[test]
-    fn a_scene_is_generated_once_per_size_and_shared() {
-        let s = small_scene();
-        let a = scene_pixels(&s, 48);
-        let b = scene_pixels(&s, 48);
-        assert!(Arc::ptr_eq(&a, &b), "the second request reuses the first generation");
-        assert_eq!(a.width.max(a.height), 48);
-        assert_eq!(a.data, s.render_fit(48).data, "the same pixels as generating it directly");
-        let c = scene_pixels(&s, 40);
-        assert_eq!(c.width.max(c.height), 40, "another size is its own generation");
-    }
-
-    #[test]
-    fn concurrent_requests_wait_for_one_generation() {
-        let s = small_scene();
-        let edge = 37; // a size no other test asks for
-        let got: Vec<_> = std::thread::scope(|sc| {
-            let hs: Vec<_> = (0..4).map(|_| sc.spawn(|| scene_pixels(&s, edge))).collect();
-            hs.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        assert!(got.windows(2).all(|w| Arc::ptr_eq(&w[0], &w[1])), "every request got the same pixels");
-    }
-
-    #[test]
-    fn the_cache_keeps_the_most_recent_scenes_within_its_limit() {
-        let key = |max_edge| SceneKey { kind: lightcraft_scenes::Kind::Dunes, seed: 1, width: 3, height: 2, max_edge };
-        let entry = |max_edge, used, px: Option<usize>| {
-            let slot: SceneSlot = Arc::new(std::sync::OnceLock::new());
-            if let Some(n) = px {
-                let _ = slot.set(Arc::new(lightcraft_raster::Rgb32f::new(n, 1)));
-            }
-            SceneEntry { key: key(max_edge), slot, used }
-        };
-        let px = std::mem::size_of::<[f32; 3]>();
-        let mut c = SceneCache { entries: vec![entry(1, 3, Some(10)), entry(2, 1, Some(10)), entry(3, 0, None), entry(4, 2, Some(10))], tick: 3 };
-        trim_scene_cache(&mut c, 25 * px);
-        let mut kept: Vec<usize> = c.entries.iter().map(|e| e.key.max_edge).collect();
-        kept.sort_unstable();
-        assert_eq!(kept, vec![1, 3, 4], "the least recently used finished scene went; the one in progress stays");
-        trim_scene_cache(&mut c, 0);
-        assert_eq!(c.entries.iter().map(|e| e.key.max_edge).collect::<Vec<_>>(), vec![3], "only the scene in progress is left");
-    }
-}
+mod tests;
